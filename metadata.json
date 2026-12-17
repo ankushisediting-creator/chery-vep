@@ -1,0 +1,6 @@
+{
+  "name": "Cherryhazee",
+  "description": "Cherryhazee — Video editing and post-production studio crafting high-retention commercials, reels, and documentary cuts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
