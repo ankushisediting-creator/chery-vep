@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
-import { SEED_PROJECTS, SEED_SETTINGS } from './src/data/studio.ts';
+import { SEED_PROJECTS, SEED_SETTINGS } from './src/content/studio.ts';
 import { extractDriveFileId, isSafeHttpUrl } from './src/lib/drive.ts';
 import {
   PROJECT_CATEGORIES,

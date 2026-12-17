@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Plus } from 'lucide-react';
-import { FAQS } from '../data/studio';
+import { FAQS } from '../content/studio';
 import { ActionPillButton, RevealSection, STUDIO_EASE } from './ui/StudioPrimitives';
 
 export function FAQ({ contactEmail }: { contactEmail: string }) {

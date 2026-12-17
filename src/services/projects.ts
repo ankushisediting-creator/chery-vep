@@ -1,3 +1,4 @@
+import { SEED_PROJECTS, SEED_SETTINGS } from '../content/studio';
 import type {
   AdminAuthStatus,
   Project,
@@ -27,6 +28,10 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
 }
 
 async function parseJson<T>(res: Response): Promise<T> {
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new Error('Studio API endpoint is unavailable in static hosting mode.');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const message =
@@ -47,13 +52,29 @@ async function parseJson<T>(res: Response): Promise<T> {
 }
 
 export async function fetchPublishedProjects(): Promise<Project[]> {
-  const res = await fetch('/api/projects');
-  return parseJson<Project[]>(res);
+  try {
+    const res = await fetch('/api/projects');
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return SEED_PROJECTS;
+    }
+    return await parseJson<Project[]>(res);
+  } catch {
+    return SEED_PROJECTS;
+  }
 }
 
 export async function fetchSiteSettings(): Promise<SiteSettings> {
-  const res = await fetch('/api/settings');
-  return parseJson<SiteSettings>(res);
+  try {
+    const res = await fetch('/api/settings');
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return SEED_SETTINGS;
+    }
+    return await parseJson<SiteSettings>(res);
+  } catch {
+    return SEED_SETTINGS;
+  }
 }
 
 export async function fetchAdminAuthStatus(): Promise<AdminAuthStatus> {

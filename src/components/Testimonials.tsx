@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useInView, useReducedMotion } from 'framer-motion';
 import { Quote } from 'lucide-react';
-import { TESTIMONIALS } from '../data/studio';
+import { TESTIMONIALS } from '../content/studio';
 import type { HeroStats } from '../types/portfolio';
 import {
   RevealItem,

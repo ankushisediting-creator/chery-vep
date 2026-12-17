@@ -3,7 +3,7 @@ import {
   SEED_PROJECTS,
   SEED_SETTINGS,
   SHOWREEL_FALLBACK_THUMBNAIL,
-} from './data/studio';
+} from './content/studio';
 import { extractDriveFileId } from './lib/drive';
 import {
   fetchPublishedProjects,
