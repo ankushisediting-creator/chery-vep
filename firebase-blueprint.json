@@ -1,0 +1,166 @@
+{
+  "entities": {
+    "Project": {
+      "title": "Project",
+      "description": "Portfolio video project hosted on Google Drive.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display title of the video project."
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 180,
+          "description": "Skills and role subtitle line."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Commercial", "Short-form", "Long-form", "Social", "Podcast"],
+          "description": "Project video category."
+        },
+        "duration": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "Formatted video duration such as 0:45."
+        },
+        "drive_url": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Original Google Drive sharing URL."
+        },
+        "drive_file_id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Extracted Google Drive file ID."
+        },
+        "thumbnail_url": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional custom thumbnail URL."
+        },
+        "client_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Client or brand name."
+        },
+        "client_logo_url": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional client logo URL."
+        },
+        "is_featured": {
+          "type": "boolean",
+          "description": "Whether the project is featured."
+        },
+        "is_published": {
+          "type": "boolean",
+          "description": "Whether the project is publicly visible."
+        },
+        "sort_order": {
+          "type": "number",
+          "description": "Display ordering integer."
+        },
+        "created_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "ISO creation timestamp."
+        }
+      },
+      "required": [
+        "title",
+        "subtitle",
+        "category",
+        "duration",
+        "drive_url",
+        "drive_file_id",
+        "thumbnail_url",
+        "client_name",
+        "client_logo_url",
+        "is_featured",
+        "is_published",
+        "sort_order",
+        "created_at"
+      ]
+    },
+    "SiteSettings": {
+      "title": "SiteSettings",
+      "description": "Public studio configuration including showreel Google Drive link, metrics, and contact details.",
+      "type": "object",
+      "properties": {
+        "views": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "retention": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "projects": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "deliveryTime": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "showreelDriveUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "contactEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "instagram": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "youtube": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "twitter": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "linkedin": {
+          "type": "string",
+          "maxLength": 300
+        }
+      },
+      "required": [
+        "views",
+        "retention",
+        "projects",
+        "deliveryTime",
+        "showreelDriveUrl",
+        "contactEmail",
+        "instagram",
+        "youtube",
+        "twitter",
+        "linkedin"
+      ]
+    }
+  },
+  "firestore": {
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "Portfolio video projects managed by studio admin and displayed publicly when published."
+    },
+    "/site_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteSettings" },
+      "description": "Global studio settings document stored at /site_settings/global."
+    }
+  }
+}

@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowUp,
   CheckCircle2,
+  Download,
   Film,
   FolderKanban,
   GripVertical,
@@ -12,6 +13,7 @@ import {
   Pencil,
   Plus,
   Settings,
+  ShieldCheck,
   Star,
   Trash2,
 } from 'lucide-react';
@@ -19,20 +21,21 @@ import {
   extractDriveFileId,
   resolveProjectThumbnail,
 } from '../../lib/drive';
+import { ADMIN_EMAIL } from '../../lib/firebase';
 import {
   createProjectAdmin,
   deleteProjectAdmin,
-  fetchAdminAuthStatus,
-  fetchAllProjectsAdmin,
-  loginAdmin,
-  logoutAdmin,
   reorderProjectsAdmin,
-  setupAdminPassword,
+  seedStarterProjectsAdmin,
+  signInAdminWithGoogle,
+  signOutAdmin,
+  subscribeAdminAuth,
+  subscribeAllProjectsAdmin,
   updateProjectAdmin,
   updateSiteSettingsAdmin,
+  type FirebaseAuthState,
 } from '../../services/projects';
 import type {
-  AdminAuthStatus,
   Project,
   ProjectInput,
   SiteSettings,
@@ -43,31 +46,58 @@ import { ProjectSlideOver } from './ProjectSlideOver';
 interface AdminPageProps {
   settings: SiteSettings;
   onSettingsUpdated: (next: SiteSettings) => void;
-  onProjectsUpdated: () => void;
   onExitAdmin: () => void;
 }
 
 type AdminTab = 'projects' | 'settings';
 
+function formatAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : '';
+  if (code === 'auth/popup-closed-by-user') {
+    return 'Google sign-in popup was closed before completing sign-in.';
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Your browser blocked the Google sign-in popup. Allow popups for this site and try again.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+  }
+  return err instanceof Error ? err.message : 'Google sign-in failed.';
+}
+
+function formatFirestoreToastError(err: unknown, fallback: string): string {
+  if (err instanceof Error) {
+    try {
+      const parsed = JSON.parse(err.message) as { error?: string };
+      if (parsed?.error) return parsed.error;
+    } catch {
+      return err.message || fallback;
+    }
+  }
+  return fallback;
+}
+
 export function AdminPage({
   settings,
   onSettingsUpdated,
-  onProjectsUpdated,
   onExitAdmin,
 }: AdminPageProps) {
-  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [email, setEmail] = useState('ankushisediting@gmail.com');
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
+  const [authState, setAuthState] = useState<FirebaseAuthState>({
+    authReady: false,
+    user: null,
+    isAuthorizedAdmin: false,
+  });
   const [authError, setAuthError] = useState<string | null>(null);
-  const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [submittingAuth, setSubmittingAuth] = useState(false);
 
   const [activeTab, setActiveTab] = useState<AdminTab>('projects');
   const [projects, setProjects] = useState<Project[]>([]);
-  const [loadingProjects, setLoadingProjects] = useState(false);
+  const [loadingProjects, setLoadingProjects] = useState(true);
   const [projectsError, setProjectsError] = useState<string | null>(null);
+  const [seedingStarter, setSeedingStarter] = useState(false);
 
   const [slideOverOpen, setSlideOverOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
@@ -88,7 +118,7 @@ export function AdminPage({
     setToast({ type, message });
     window.setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
-    }, 3400);
+    }, 3600);
   }, []);
 
   useEffect(() => {
@@ -106,130 +136,91 @@ export function AdminPage({
     };
   }, []);
 
-  // Cooldown countdown timer
+  // Subscribe to Firebase Auth state
   useEffect(() => {
-    if (cooldownSeconds <= 0) return;
-    const timer = window.setInterval(() => {
-      setCooldownSeconds((prev) => Math.max(0, prev - 1));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [cooldownSeconds]);
-
-  const loadAdminProjects = useCallback(async () => {
-    setLoadingProjects(true);
-    setProjectsError(null);
-    try {
-      const list = await fetchAllProjectsAdmin();
-      setProjects(list);
-    } catch (err) {
-      setProjectsError(
-        err instanceof Error ? err.message : 'Unable to load projects.'
-      );
-    } finally {
-      setLoadingProjects(false);
-    }
+    return subscribeAdminAuth((nextState) => {
+      setAuthState(nextState);
+    });
   }, []);
 
+  // Subscribe to live Firestore projects only once auth is ready & authorized
   useEffect(() => {
-    let active = true;
-    (async () => {
-      setAuthLoading(true);
-      try {
-        const status = await fetchAdminAuthStatus();
-        if (!active) return;
-        setAuthStatus(status);
-        setEmail(status.adminEmail);
-        if (status.cooldownRemainingSeconds) {
-          setCooldownSeconds(status.cooldownRemainingSeconds);
-        }
-        if (status.authenticated) {
-          await loadAdminProjects();
-        }
-      } catch {
-        if (active) {
-          setAuthError('Could not connect to studio server.');
-        }
-      } finally {
-        if (active) setAuthLoading(false);
+    if (!authState.authReady || !authState.isAuthorizedAdmin) {
+      setProjects([]);
+      setLoadingProjects(false);
+      return;
+    }
+
+    setLoadingProjects(true);
+    setProjectsError(null);
+    const unsubscribe = subscribeAllProjectsAdmin(
+      (list) => {
+        setProjects(list);
+        setLoadingProjects(false);
+      },
+      (err) => {
+        setProjectsError(
+          formatFirestoreToastError(err, 'Unable to load projects from Firestore.')
+        );
+        setLoadingProjects(false);
       }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [loadAdminProjects]);
+    );
 
-  const handleAuthSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (cooldownSeconds > 0) return;
+    return unsubscribe;
+  }, [authState.authReady, authState.isAuthorizedAdmin]);
 
+  const handleGoogleSignIn = async () => {
     setAuthError(null);
     setSubmittingAuth(true);
-
     try {
-      if (authStatus?.needsSetup) {
-        if (password.length < 8) {
-          setAuthError('Password must be at least 8 characters.');
-          setSubmittingAuth(false);
-          return;
-        }
-        if (password !== confirmPassword) {
-          setAuthError('Passwords do not match.');
-          setSubmittingAuth(false);
-          return;
-        }
-        await setupAdminPassword(email, password);
-      } else {
-        await loginAdmin(email, password);
-      }
-
-      setPassword('');
-      setConfirmPassword('');
-      setAuthStatus({
-        authenticated: true,
-        needsSetup: false,
-        adminEmail: email,
-      });
-      await loadAdminProjects();
+      await signInAdminWithGoogle();
     } catch (err) {
-      const typed = err as Error & { cooldownRemainingSeconds?: number };
-      setAuthError(typed.message || 'Authentication failed.');
-      if (typed.cooldownRemainingSeconds) {
-        setCooldownSeconds(typed.cooldownRemainingSeconds);
-      }
+      setAuthError(formatAuthError(err));
     } finally {
       setSubmittingAuth(false);
     }
   };
 
   const handleSignOut = async () => {
-    await logoutAdmin();
-    setAuthStatus((prev) =>
-      prev ? { ...prev, authenticated: false } : null
-    );
+    await signOutAdmin();
     setProjects([]);
+  };
+
+  const handleSeedStarterProjects = async () => {
+    setSeedingStarter(true);
+    try {
+      await seedStarterProjectsAdmin();
+      showToast('success', 'Starter showcase loaded to cloud database.');
+    } catch (err) {
+      showToast(
+        'error',
+        formatFirestoreToastError(err, 'Failed to load starter showcase.')
+      );
+    } finally {
+      setSeedingStarter(false);
+    }
   };
 
   const handleSaveProject = async (input: ProjectInput) => {
     setSavingProject(true);
     try {
       if (editingProject) {
-        const updated = await updateProjectAdmin(editingProject.id, input);
-        setProjects((prev) =>
-          prev.map((p) => (p.id === updated.id ? updated : p))
-        );
-        showToast('success', 'Project updated.');
+        await updateProjectAdmin(editingProject, input);
+        showToast('success', 'Project updated live for everyone.');
       } else {
-        const created = await createProjectAdmin(input);
-        setProjects((prev) => [...prev, created]);
-        showToast('success', 'Project added.');
+        const maxOrder = projects.reduce(
+          (max, p) => Math.max(max, p.sort_order),
+          -1
+        );
+        await createProjectAdmin(input, maxOrder + 1);
+        showToast('success', 'Project published live to portfolio.');
       }
       setSlideOverOpen(false);
       setEditingProject(null);
-      onProjectsUpdated();
     } catch (err) {
       showToast(
         'error',
-        err instanceof Error ? err.message : 'Failed to save project.'
+        formatFirestoreToastError(err, 'Failed to save project.')
       );
     } finally {
       setSavingProject(false);
@@ -243,46 +234,42 @@ export function AdminPage({
     const previous = projects;
     const nextValue = !project[field];
 
-    // Optimistic UI update
     setProjects((prev) =>
       prev.map((p) => (p.id === project.id ? { ...p, [field]: nextValue } : p))
     );
 
     try {
-      await updateProjectAdmin(project.id, { [field]: nextValue });
-      onProjectsUpdated();
+      await updateProjectAdmin(project, { [field]: nextValue });
       showToast(
         'success',
         field === 'is_published'
           ? nextValue
-            ? 'Project published.'
+            ? 'Project published live.'
             : 'Moved to drafts.'
           : nextValue
             ? 'Marked as featured.'
             : 'Removed from featured.'
       );
     } catch (err) {
-      // Rollback on error
       setProjects(previous);
       showToast(
         'error',
-        err instanceof Error ? err.message : 'Update failed. Reverted.'
+        formatFirestoreToastError(err, 'Update failed. Reverted.')
       );
     }
   };
 
   const commitReorder = async (nextList: Project[], previousList: Project[]) => {
-    setProjects(nextList);
+    const reindexed = nextList.map((p, idx) => ({ ...p, sort_order: idx }));
+    setProjects(reindexed);
     try {
-      const updated = await reorderProjectsAdmin(nextList.map((p) => p.id));
-      setProjects(updated);
-      onProjectsUpdated();
-      showToast('success', 'Order saved.');
+      await reorderProjectsAdmin(reindexed);
+      showToast('success', 'Display order saved globally.');
     } catch (err) {
       setProjects(previousList);
       showToast(
         'error',
-        err instanceof Error ? err.message : 'Reorder failed. Reverted.'
+        formatFirestoreToastError(err, 'Reorder failed. Reverted.')
       );
     }
   };
@@ -322,14 +309,12 @@ export function AdminPage({
     const targetId = deleteTarget.id;
     try {
       await deleteProjectAdmin(targetId);
-      setProjects((prev) => prev.filter((p) => p.id !== targetId));
       setDeleteTarget(null);
-      onProjectsUpdated();
       showToast('success', 'Project deleted.');
     } catch (err) {
       showToast(
         'error',
-        err instanceof Error ? err.message : 'Delete failed.'
+        formatFirestoreToastError(err, 'Delete failed.')
       );
     } finally {
       setDeleting(false);
@@ -342,11 +327,11 @@ export function AdminPage({
     try {
       const saved = await updateSiteSettingsAdmin(settingsDraft);
       onSettingsUpdated(saved);
-      showToast('success', 'Studio settings saved.');
+      showToast('success', 'Studio settings saved globally.');
     } catch (err) {
       showToast(
         'error',
-        err instanceof Error ? err.message : 'Failed to save settings.'
+        formatFirestoreToastError(err, 'Failed to save settings.')
       );
     } finally {
       setSavingSettings(false);
@@ -357,7 +342,7 @@ export function AdminPage({
     !settingsDraft.showreelDriveUrl.trim() ||
     extractDriveFileId(settingsDraft.showreelDriveUrl).length >= 10;
 
-  if (authLoading) {
+  if (!authState.authReady) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#0B132B] px-5">
         <div className="h-10 w-10 animate-spin rounded-full border-2 border-[#3A506B] border-t-[#5BC0BE]" />
@@ -365,8 +350,11 @@ export function AdminPage({
     );
   }
 
-  // Unauthenticated View — Login / First-Run Setup Glass Card
-  if (!authStatus?.authenticated) {
+  // Unauthenticated or wrong Google account
+  if (!authState.isAuthorizedAdmin) {
+    const signedInWrongAccount =
+      authState.user && !authState.isAuthorizedAdmin;
+
     return (
       <div className="relative flex min-h-screen items-center justify-center bg-[#0B132B] px-5 py-16">
         <div className="w-full max-w-md rounded-[24px] border border-white/10 bg-[#1C2541]/65 p-7 shadow-[0_24px_60px_rgba(0,0,0,0.45)] backdrop-blur-xl sm:p-9">
@@ -382,91 +370,58 @@ export function AdminPage({
             </button>
           </div>
 
+          <div className="mb-4 inline-flex h-11 w-11 items-center justify-center rounded-2xl border border-[#5BC0BE]/30 bg-[#5BC0BE]/10 text-[#5BC0BE]">
+            <ShieldCheck className="h-5 w-5" strokeWidth={1.5} />
+          </div>
+
           <h1 className="font-display text-2xl font-extrabold text-white">
-            {authStatus?.needsSetup ? 'Set studio password' : 'Studio sign in'}
+            Studio Admin Access
           </h1>
-          <p className="mt-1.5 text-sm text-white/62">
-            {authStatus?.needsSetup
-              ? 'Create your admin password to unlock portfolio management.'
-              : 'Sign in with your Cherryhazee administrator credentials.'}
+          <p className="mt-2 text-sm leading-relaxed text-white/65">
+            Sign in with Google using{' '}
+            <span className="font-medium text-white">{ADMIN_EMAIL}</span> to
+            add Drive links and update the live portfolio for every visitor.
           </p>
 
-          {cooldownSeconds > 0 && (
-            <div className="mt-5 flex items-center gap-2.5 rounded-xl border border-red-400/40 bg-red-500/10 px-4 py-3 text-xs text-red-200">
-              <AlertCircle className="h-4 w-4 shrink-0" strokeWidth={1.5} />
-              <span className="tabular-nums">
-                Too many failed attempts. Try again in {cooldownSeconds}s.
+          {signedInWrongAccount && (
+            <div className="mt-5 flex items-start gap-2.5 rounded-xl border border-red-400/40 bg-red-500/10 px-4 py-3 text-xs leading-relaxed text-red-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} />
+              <span>
+                Currently signed in as {authState.user?.email}. Only{' '}
+                {ADMIN_EMAIL} has write access.
               </span>
             </div>
           )}
 
-          {authError && cooldownSeconds === 0 && (
-            <div className="mt-5 flex items-center gap-2.5 rounded-xl border border-red-400/40 bg-red-500/10 px-4 py-3 text-xs text-red-200">
-              <AlertCircle className="h-4 w-4 shrink-0" strokeWidth={1.5} />
+          {authError && (
+            <div className="mt-5 flex items-start gap-2.5 rounded-xl border border-red-400/40 bg-red-500/10 px-4 py-3 text-xs leading-relaxed text-red-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.5} />
               <span>{authError}</span>
             </div>
           )}
 
-          <form onSubmit={handleAuthSubmit} className="mt-6 space-y-4">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-white/75">
-                Email
-              </label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full rounded-xl border border-[#3A506B]/60 bg-[#0B132B]/70 px-4 py-2.5 text-sm text-white focus:border-[#5BC0BE] focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-white/75">
-                Password
-              </label>
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={
-                  authStatus?.needsSetup
-                    ? 'Minimum 8 characters'
-                    : 'Enter password'
-                }
-                className="w-full rounded-xl border border-[#3A506B]/60 bg-[#0B132B]/70 px-4 py-2.5 text-sm text-white placeholder:text-white/30 focus:border-[#5BC0BE] focus:outline-none"
-              />
-            </div>
-
-            {authStatus?.needsSetup && (
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-white/75">
-                  Confirm password
-                </label>
-                <input
-                  type="password"
-                  required
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Re-enter password"
-                  className="w-full rounded-xl border border-[#3A506B]/60 bg-[#0B132B]/70 px-4 py-2.5 text-sm text-white placeholder:text-white/30 focus:border-[#5BC0BE] focus:outline-none"
-                />
-              </div>
-            )}
-
+          <div className="mt-7 space-y-3">
             <button
-              type="submit"
-              disabled={submittingAuth || cooldownSeconds > 0}
-              className="mt-2 w-full rounded-full bg-[#5BC0BE] px-6 py-3 text-sm font-semibold text-[#0B132B] transition-colors hover:bg-[#6fd0ce] disabled:opacity-50"
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={submittingAuth}
+              className="flex w-full items-center justify-center gap-3 rounded-full bg-[#5BC0BE] px-6 py-3.5 text-sm font-semibold text-[#0B132B] transition-colors hover:bg-[#6fd0ce] disabled:opacity-50"
             >
-              {submittingAuth
-                ? 'Verifying…'
-                : authStatus?.needsSetup
-                  ? 'Claim admin access'
-                  : 'Sign in'}
+              <span>
+                {submittingAuth ? 'Connecting Google…' : 'Continue with Google'}
+              </span>
             </button>
-          </form>
+
+            {signedInWrongAccount && (
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="w-full rounded-full border border-[#3A506B]/60 px-6 py-2.5 text-xs font-medium text-white/75 transition-colors hover:border-white/40 hover:text-white"
+              >
+                Sign out current account
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -539,9 +494,9 @@ export function AdminPage({
             </nav>
           </div>
 
-          <div className="mt-6 border-t border-[#3A506B]/40 pt-5 hidden lg:block">
+          <div className="mt-6 hidden border-t border-[#3A506B]/40 pt-5 lg:block">
             <p className="truncate text-xs text-white/45">
-              {authStatus.adminEmail}
+              {authState.user?.email || ADMIN_EMAIL}
             </p>
             <button
               type="button"
@@ -564,8 +519,8 @@ export function AdminPage({
                     Portfolio Projects
                   </h1>
                   <p className="mt-1 text-sm text-white/60">
-                    Drag rows to reorder display order, toggle visibility, or
-                    attach Google Drive links.
+                    Add Google Drive video links, reorder display order, or
+                    toggle visibility. Changes sync live for everyone.
                   </p>
                 </div>
 
@@ -604,31 +559,41 @@ export function AdminPage({
               ) : projectsError ? (
                 <div className="mt-8 rounded-2xl border border-red-400/40 bg-red-500/10 p-6 text-center">
                   <p className="text-sm text-red-200">{projectsError}</p>
-                  <button
-                    type="button"
-                    onClick={loadAdminProjects}
-                    className="mt-3 rounded-full bg-[#5BC0BE] px-4 py-2 text-xs font-semibold text-[#0B132B]"
-                  >
-                    Retry
-                  </button>
                 </div>
               ) : projects.length === 0 ? (
                 <div className="mt-8 flex flex-col items-center justify-center rounded-[22px] border border-[#3A506B]/45 bg-[#1C2541]/50 px-6 py-16 text-center">
                   <Film className="mb-3 h-8 w-8 text-[#5BC0BE]" strokeWidth={1.5} />
                   <p className="font-display text-lg font-bold text-white">
-                    No projects yet. Add your first one
+                    Cloud portfolio is empty
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingProject(null);
-                      setSlideOverOpen(true);
-                    }}
-                    className="mt-4 inline-flex items-center gap-2 rounded-full bg-[#5BC0BE] px-5 py-2.5 text-sm font-semibold text-[#0B132B]"
-                  >
-                    <Plus className="h-4 w-4" strokeWidth={1.75} />
-                    <span>Add project</span>
-                  </button>
+                  <p className="mt-1.5 max-w-md text-sm text-white/60">
+                    Add your first Google Drive video project, or load the 5
+                    starter showcase cards to attach your Drive links.
+                  </p>
+                  <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingProject(null);
+                        setSlideOverOpen(true);
+                      }}
+                      className="inline-flex items-center gap-2 rounded-full bg-[#5BC0BE] px-5 py-2.5 text-sm font-semibold text-[#0B132B]"
+                    >
+                      <Plus className="h-4 w-4" strokeWidth={1.75} />
+                      <span>Add project</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={seedingStarter}
+                      onClick={handleSeedStarterProjects}
+                      className="inline-flex items-center gap-2 rounded-full border border-[#3A506B]/70 bg-[#1C2541] px-5 py-2.5 text-sm font-medium text-white/85 transition-colors hover:border-[#5BC0BE]/60 hover:text-white disabled:opacity-50"
+                    >
+                      <Download className="h-4 w-4 text-[#5BC0BE]" strokeWidth={1.5} />
+                      <span>
+                        {seedingStarter ? 'Loading…' : 'Load starter showcase (5)'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="mt-8 space-y-3">
@@ -686,11 +651,19 @@ export function AdminPage({
                               <span className="truncate">
                                 {project.client_name}
                               </span>
+                              {project.drive_file_id && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-[#5BC0BE]/90">
+                                    Drive linked
+                                  </span>
+                                </>
+                              )}
                             </div>
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center justify-end gap-2.5 shrink-0">
+                        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2.5">
                           {/* Accessible Reorder Arrows */}
                           <div className="flex items-center gap-1">
                             <button
@@ -721,8 +694,8 @@ export function AdminPage({
                             }
                             className={`rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
                               project.is_published
-                                ? 'bg-[#5BC0BE]/20 text-[#5BC0BE] border border-[#5BC0BE]/40'
-                                : 'bg-[#0B132B]/70 text-white/50 border border-[#3A506B]/50'
+                                ? 'border border-[#5BC0BE]/40 bg-[#5BC0BE]/20 text-[#5BC0BE]'
+                                : 'border border-[#3A506B]/50 bg-[#0B132B]/70 text-white/50'
                             }`}
                           >
                             {project.is_published ? 'Published' : 'Draft'}
@@ -790,7 +763,7 @@ export function AdminPage({
               </h1>
               <p className="mt-1 text-sm text-white/60">
                 Update hero stats, showreel Google Drive link, contact email,
-                and social profiles.
+                and social profiles globally.
               </p>
 
               <form onSubmit={handleSaveSettings} className="mt-8 space-y-6">
@@ -805,6 +778,8 @@ export function AdminPage({
                       </label>
                       <input
                         type="text"
+                        required
+                        maxLength={30}
                         value={settingsDraft.stats.views}
                         onChange={(e) =>
                           setSettingsDraft((s) => ({
@@ -821,6 +796,8 @@ export function AdminPage({
                       </label>
                       <input
                         type="text"
+                        required
+                        maxLength={30}
                         value={settingsDraft.stats.retention}
                         onChange={(e) =>
                           setSettingsDraft((s) => ({
@@ -837,6 +814,8 @@ export function AdminPage({
                       </label>
                       <input
                         type="text"
+                        required
+                        maxLength={30}
                         value={settingsDraft.stats.projects}
                         onChange={(e) =>
                           setSettingsDraft((s) => ({
@@ -853,6 +832,8 @@ export function AdminPage({
                       </label>
                       <input
                         type="text"
+                        required
+                        maxLength={30}
                         value={settingsDraft.stats.deliveryTime}
                         onChange={(e) =>
                           setSettingsDraft((s) => ({
@@ -866,7 +847,7 @@ export function AdminPage({
                   </div>
                 </div>
 
-                <div className="rounded-[22px] border border-[#3A506B]/45 bg-[#1C2541]/60 p-6 space-y-4">
+                <div className="space-y-4 rounded-[22px] border border-[#3A506B]/45 bg-[#1C2541]/60 p-6">
                   <h2 className="font-display text-lg font-bold text-white">
                     Showreel &amp; Contact
                   </h2>
@@ -887,6 +868,7 @@ export function AdminPage({
                     </div>
                     <input
                       type="url"
+                      maxLength={500}
                       value={settingsDraft.showreelDriveUrl}
                       onChange={(e) =>
                         setSettingsDraft((s) => ({
@@ -906,6 +888,7 @@ export function AdminPage({
                     <input
                       type="email"
                       required
+                      maxLength={120}
                       value={settingsDraft.contactEmail}
                       onChange={(e) =>
                         setSettingsDraft((s) => ({
@@ -931,6 +914,7 @@ export function AdminPage({
                           </label>
                           <input
                             type="url"
+                            maxLength={300}
                             value={settingsDraft.socialLinks[key]}
                             onChange={(e) =>
                               setSettingsDraft((s) => ({

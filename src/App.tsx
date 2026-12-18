@@ -6,8 +6,8 @@ import {
 } from './content/studio';
 import { extractDriveFileId } from './lib/drive';
 import {
-  fetchPublishedProjects,
-  fetchSiteSettings,
+  subscribePublishedProjects,
+  subscribeSiteSettings,
 } from './services/projects';
 import type { Project, SiteSettings } from './types/portfolio';
 import { Navbar } from './components/Navbar';
@@ -50,6 +50,7 @@ export default function App() {
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [settings, setSettings] = useState<SiteSettings>(SEED_SETTINGS);
   const [activeVideo, setActiveVideo] = useState<VideoModalData | null>(null);
+  const [retryCounter, setRetryCounter] = useState(0);
 
   const navigate = useCallback((to: string) => {
     if (window.location.pathname === to) return;
@@ -77,28 +78,44 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [navigate]);
 
-  const loadPortfolio = useCallback(async () => {
+  // Live Firestore subscriptions for published projects and studio settings
+  useEffect(() => {
     setLoadingProjects(true);
     setProjectsError(null);
-    try {
-      const [projData, settingsData] = await Promise.all([
-        fetchPublishedProjects(),
-        fetchSiteSettings(),
-      ]);
-      setProjects(projData);
-      setSettings(settingsData);
-    } catch (err) {
-      setProjectsError(
-        err instanceof Error ? err.message : 'Unable to load projects.'
-      );
-    } finally {
-      setLoadingProjects(false);
-    }
-  }, []);
 
-  useEffect(() => {
-    loadPortfolio();
-  }, [loadPortfolio]);
+    const unsubProjects = subscribePublishedProjects(
+      (list) => {
+        setProjects(list);
+        setLoadingProjects(false);
+      },
+      (err) => {
+        let friendly = 'Unable to load portfolio projects.';
+        if (err instanceof Error && err.message) {
+          try {
+            const parsed = JSON.parse(err.message) as { error?: string };
+            if (parsed?.error) friendly = parsed.error;
+          } catch {
+            friendly = err.message;
+          }
+        }
+        setProjectsError(friendly);
+        setLoadingProjects(false);
+      }
+    );
+
+    const unsubSettings = subscribeSiteSettings((nextSettings) => {
+      setSettings(nextSettings);
+    });
+
+    return () => {
+      unsubProjects();
+      unsubSettings();
+    };
+  }, [retryCounter]);
+
+  const handleRetry = useCallback(() => {
+    setRetryCounter((c) => c + 1);
+  }, []);
 
   const isAdminRoute =
     pathname === '/cherry-admin' || pathname === '/cherry-admin/';
@@ -115,7 +132,6 @@ export default function App() {
         <AdminPage
           settings={settings}
           onSettingsUpdated={(next) => setSettings(next)}
-          onProjectsUpdated={loadPortfolio}
           onExitAdmin={() => navigate('/')}
         />
       </Suspense>
@@ -168,7 +184,7 @@ export default function App() {
             projects={projects}
             loading={loadingProjects}
             error={projectsError}
-            onRetry={loadPortfolio}
+            onRetry={handleRetry}
             onSelectProject={openProjectModal}
           />
           <Testimonials stats={settings.stats} />

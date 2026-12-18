@@ -1,418 +1,414 @@
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Unsubscribe,
+} from 'firebase/firestore';
 import { SEED_PROJECTS, SEED_SETTINGS } from '../content/studio';
 import { extractDriveFileId, isSafeHttpUrl } from '../lib/drive';
-import type {
-  AdminAuthStatus,
-  Project,
-  ProjectInput,
-  SiteSettings,
+import {
+  ADMIN_EMAIL,
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from '../lib/firebase';
+import {
+  PROJECT_CATEGORIES,
+  type Project,
+  type ProjectCategory,
+  type ProjectInput,
+  type SiteSettings,
 } from '../types/portfolio';
 
-const ADMIN_EMAIL = 'ankushisediting@gmail.com';
-const STATIC_ADMIN_SHA256 =
-  'fc68190462e2efa6579be33ff71b81c57a6a64b356d6d8a6fa19cbd59e983bbf';
-const LS_PROJECTS_KEY = 'cherryhazee_projects_v1';
-const LS_SETTINGS_KEY = 'cherryhazee_settings_v1';
-
-let authTokenMemory: string | null = null;
-let staticModeDetected = false;
-let staticAuthenticated = false;
-let staticFailedCount = 0;
-let staticLockedUntil = 0;
-
-export function setAdminToken(token: string | null): void {
-  authTokenMemory = token;
+export interface FirebaseAuthState {
+  authReady: boolean;
+  user: User | null;
+  isAuthorizedAdmin: boolean;
 }
 
-export function getAdminToken(): string | null {
-  return authTokenMemory;
+const VALID_CATEGORY_SET = new Set<ProjectCategory>(PROJECT_CATEGORIES);
+
+function clampString(val: unknown, fallback: string, maxLen: number): string {
+  const str = typeof val === 'string' ? val.trim() : '';
+  const resolved = str || fallback;
+  return resolved.slice(0, maxLen);
 }
 
-function authHeaders(extra?: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...extra,
-  };
-  if (authTokenMemory) {
-    headers['Authorization'] = `Bearer ${authTokenMemory}`;
-  }
-  return headers;
+function clampOptionalString(val: unknown, maxLen: number): string {
+  if (typeof val !== 'string') return '';
+  return val.trim().slice(0, maxLen);
 }
 
-function isJsonResponse(res: Response): boolean {
-  const contentType = res.headers.get('content-type') || '';
-  return contentType.includes('application/json');
+function sanitizeCategory(val: unknown): ProjectCategory {
+  if (typeof val === 'string' && VALID_CATEGORY_SET.has(val as ProjectCategory)) {
+    return val as ProjectCategory;
+  }
+  return 'Commercial';
 }
 
-function readLocalProjects(): Project[] {
-  try {
-    const raw = window.localStorage.getItem(LS_PROJECTS_KEY);
-    if (!raw) return [...SEED_PROJECTS];
-    const parsed = JSON.parse(raw) as Project[];
-    return Array.isArray(parsed) ? parsed : [...SEED_PROJECTS];
-  } catch {
-    return [...SEED_PROJECTS];
-  }
+function sanitizeSortOrder(val: unknown, fallback: number): number {
+  const num = typeof val === 'number' && Number.isFinite(val) ? Math.trunc(val) : fallback;
+  return Math.max(0, Math.min(10000, num));
 }
 
-function writeLocalProjects(projects: Project[]): void {
-  try {
-    window.localStorage.setItem(LS_PROJECTS_KEY, JSON.stringify(projects));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
+function buildProjectPayload(
+  input: ProjectInput,
+  sortOrder: number,
+  createdAt: string
+) {
+  const driveUrl = clampOptionalString(input.drive_url, 500);
+  const extractedId =
+    extractDriveFileId(driveUrl) ||
+    extractDriveFileId(clampOptionalString(input.drive_file_id, 128));
+  const rawThumb = clampOptionalString(input.thumbnail_url, 500);
+  const safeThumb = rawThumb && isSafeHttpUrl(rawThumb) ? rawThumb : '';
 
-function readLocalSettings(): SiteSettings {
-  try {
-    const raw = window.localStorage.getItem(LS_SETTINGS_KEY);
-    if (!raw) return SEED_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<SiteSettings>;
-    return {
-      ...SEED_SETTINGS,
-      ...parsed,
-      stats: { ...SEED_SETTINGS.stats, ...parsed.stats },
-      socialLinks: { ...SEED_SETTINGS.socialLinks, ...parsed.socialLinks },
-    };
-  } catch {
-    return SEED_SETTINGS;
-  }
-}
-
-function writeLocalSettings(settings: SiteSettings): void {
-  try {
-    window.localStorage.setItem(LS_SETTINGS_KEY, JSON.stringify(settings));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  const encoded = new TextEncoder().encode(value);
-  const digest = await crypto.subtle.digest('SHA-256', encoded);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-async function parseJson<T>(res: Response): Promise<T> {
-  if (!isJsonResponse(res)) {
-    staticModeDetected = true;
-    throw new Error('STATIC_MODE');
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const message =
-      typeof data?.error === 'string'
-        ? data.error
-        : `Request failed with status ${res.status}`;
-    const err = new Error(message) as Error & {
-      status?: number;
-      cooldownRemainingSeconds?: number;
-    };
-    err.status = res.status;
-    if (typeof data?.cooldownRemainingSeconds === 'number') {
-      err.cooldownRemainingSeconds = data.cooldownRemainingSeconds;
-    }
-    throw err;
-  }
-  return data as T;
-}
-
-export async function fetchPublishedProjects(): Promise<Project[]> {
-  if (staticModeDetected) {
-    return readLocalProjects()
-      .filter((p) => p.is_published)
-      .sort((a, b) => a.sort_order - b.sort_order);
-  }
-  try {
-    const res = await fetch('/api/projects');
-    if (!isJsonResponse(res)) {
-      staticModeDetected = true;
-      return readLocalProjects()
-        .filter((p) => p.is_published)
-        .sort((a, b) => a.sort_order - b.sort_order);
-    }
-    return await parseJson<Project[]>(res);
-  } catch {
-    return readLocalProjects()
-      .filter((p) => p.is_published)
-      .sort((a, b) => a.sort_order - b.sort_order);
-  }
-}
-
-export async function fetchSiteSettings(): Promise<SiteSettings> {
-  if (staticModeDetected) {
-    return readLocalSettings();
-  }
-  try {
-    const res = await fetch('/api/settings');
-    if (!isJsonResponse(res)) {
-      staticModeDetected = true;
-      return readLocalSettings();
-    }
-    return await parseJson<SiteSettings>(res);
-  } catch {
-    return readLocalSettings();
-  }
-}
-
-export async function fetchAdminAuthStatus(): Promise<AdminAuthStatus> {
-  if (!staticModeDetected) {
-    try {
-      const res = await fetch('/api/auth/status', {
-        headers: authHeaders(),
-      });
-      if (isJsonResponse(res)) {
-        return await parseJson<AdminAuthStatus>(res);
-      }
-      staticModeDetected = true;
-    } catch {
-      staticModeDetected = true;
-    }
-  }
-
-  const cooldown =
-    staticLockedUntil > Date.now()
-      ? Math.ceil((staticLockedUntil - Date.now()) / 1000)
-      : 0;
   return {
-    authenticated: staticAuthenticated,
-    needsSetup: false,
-    adminEmail: ADMIN_EMAIL,
-    cooldownRemainingSeconds: cooldown,
-  };
-}
-
-export async function setupAdminPassword(
-  email: string,
-  password: string
-): Promise<{ token: string; adminEmail: string }> {
-  const res = await fetch('/api/auth/setup', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password }),
-  });
-  const data = await parseJson<{ token: string; adminEmail: string }>(res);
-  setAdminToken(data.token);
-  return data;
-}
-
-export async function loginAdmin(
-  email: string,
-  password: string
-): Promise<{ token: string; adminEmail: string }> {
-  if (!staticModeDetected) {
-    const res = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-    });
-    if (isJsonResponse(res)) {
-      const data = await parseJson<{ token: string; adminEmail: string }>(res);
-      setAdminToken(data.token);
-      return data;
-    }
-    staticModeDetected = true;
-  }
-
-  // Static Vercel fallback verification
-  if (staticLockedUntil > Date.now()) {
-    const remaining = Math.ceil((staticLockedUntil - Date.now()) / 1000);
-    const err = new Error(
-      `Too many failed attempts. Try again in ${remaining}s.`
-    ) as Error & { cooldownRemainingSeconds?: number };
-    err.cooldownRemainingSeconds = remaining;
-    throw err;
-  }
-
-  const digest = await sha256Hex(password);
-  if (
-    email.trim().toLowerCase() !== ADMIN_EMAIL ||
-    digest !== STATIC_ADMIN_SHA256
-  ) {
-    staticFailedCount += 1;
-    if (staticFailedCount >= 5) {
-      staticLockedUntil = Date.now() + 5 * 60 * 1000;
-      const err = new Error(
-        'Too many failed attempts. Locked for 5 minutes.'
-      ) as Error & { cooldownRemainingSeconds?: number };
-      err.cooldownRemainingSeconds = 300;
-      throw err;
-    }
-    throw new Error('Invalid email or password.');
-  }
-
-  staticFailedCount = 0;
-  staticAuthenticated = true;
-  const token = 'static-session';
-  setAdminToken(token);
-  return { token, adminEmail: ADMIN_EMAIL };
-}
-
-export async function logoutAdmin(): Promise<void> {
-  if (!staticModeDetected) {
-    await fetch('/api/auth/logout', {
-      method: 'POST',
-      headers: authHeaders(),
-    }).catch(() => {});
-  }
-  staticAuthenticated = false;
-  setAdminToken(null);
-}
-
-export async function fetchAllProjectsAdmin(): Promise<Project[]> {
-  if (!staticModeDetected) {
-    const res = await fetch('/api/admin/projects', {
-      headers: authHeaders(),
-    });
-    if (isJsonResponse(res)) {
-      return parseJson<Project[]>(res);
-    }
-    staticModeDetected = true;
-  }
-  return readLocalProjects().sort((a, b) => a.sort_order - b.sort_order);
-}
-
-export async function createProjectAdmin(input: ProjectInput): Promise<Project> {
-  if (!staticModeDetected) {
-    const res = await fetch('/api/admin/projects', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify(input),
-    });
-    if (isJsonResponse(res)) {
-      return parseJson<Project>(res);
-    }
-    staticModeDetected = true;
-  }
-
-  const existing = readLocalProjects();
-  const maxOrder = existing.reduce((max, p) => Math.max(max, p.sort_order), -1);
-  const fileId =
-    extractDriveFileId(input.drive_url) ||
-    extractDriveFileId(input.drive_file_id || '');
-  const created: Project = {
-    id: crypto.randomUUID(),
-    title: input.title,
-    subtitle: input.subtitle || 'Video Edit · Color Grade',
-    category: input.category,
-    duration: input.duration || '0:30',
-    drive_url: input.drive_url || '',
-    drive_file_id: fileId,
-    thumbnail_url:
-      input.thumbnail_url && isSafeHttpUrl(input.thumbnail_url)
-        ? input.thumbnail_url
-        : '',
-    client_name: input.client_name || 'Studio Client',
-    client_logo_url: '',
+    title: clampString(input.title, 'Untitled Project', 120),
+    subtitle: clampOptionalString(input.subtitle || 'Video Edit · Color Grade', 180),
+    category: sanitizeCategory(input.category),
+    duration: clampString(input.duration, '0:30', 20),
+    drive_url: driveUrl,
+    drive_file_id: extractedId.slice(0, 128),
+    thumbnail_url: safeThumb,
+    client_name: clampString(input.client_name, 'Studio Client', 100),
+    client_logo_url: clampOptionalString(input.client_logo_url, 500),
     is_featured: Boolean(input.is_featured),
     is_published: input.is_published !== false,
-    sort_order: maxOrder + 1,
-    created_at: new Date().toISOString(),
+    sort_order: sanitizeSortOrder(sortOrder, 0),
+    created_at: clampString(createdAt, new Date().toISOString(), 64),
   };
-  writeLocalProjects([...existing, created]);
-  return created;
+}
+
+function docToProject(id: string, data: Record<string, unknown>): Project {
+  return {
+    id,
+    title: clampString(data.title, 'Untitled Project', 120),
+    subtitle: clampOptionalString(data.subtitle, 180),
+    category: sanitizeCategory(data.category),
+    duration: clampString(data.duration, '0:30', 20),
+    drive_url: clampOptionalString(data.drive_url, 500),
+    drive_file_id: clampOptionalString(data.drive_file_id, 128),
+    thumbnail_url: clampOptionalString(data.thumbnail_url, 500),
+    client_name: clampString(data.client_name, 'Studio Client', 100),
+    client_logo_url: clampOptionalString(data.client_logo_url, 500),
+    is_featured: Boolean(data.is_featured),
+    is_published: Boolean(data.is_published),
+    sort_order: sanitizeSortOrder(data.sort_order, 0),
+    created_at: clampString(data.created_at, new Date().toISOString(), 64),
+  };
+}
+
+function settingsToFirestore(settings: SiteSettings) {
+  return {
+    views: clampString(settings.stats.views, SEED_SETTINGS.stats.views, 30),
+    retention: clampString(settings.stats.retention, SEED_SETTINGS.stats.retention, 30),
+    projects: clampString(settings.stats.projects, SEED_SETTINGS.stats.projects, 30),
+    deliveryTime: clampString(
+      settings.stats.deliveryTime,
+      SEED_SETTINGS.stats.deliveryTime,
+      30
+    ),
+    showreelDriveUrl: clampOptionalString(settings.showreelDriveUrl, 500),
+    contactEmail: clampString(settings.contactEmail, ADMIN_EMAIL, 120),
+    instagram: clampOptionalString(settings.socialLinks.instagram, 300),
+    youtube: clampOptionalString(settings.socialLinks.youtube, 300),
+    twitter: clampOptionalString(settings.socialLinks.twitter, 300),
+    linkedin: clampOptionalString(settings.socialLinks.linkedin, 300),
+  };
+}
+
+function firestoreToSettings(data: Record<string, unknown>): SiteSettings {
+  return {
+    stats: {
+      views: clampString(data.views, SEED_SETTINGS.stats.views, 30),
+      retention: clampString(data.retention, SEED_SETTINGS.stats.retention, 30),
+      projects: clampString(data.projects, SEED_SETTINGS.stats.projects, 30),
+      deliveryTime: clampString(
+        data.deliveryTime,
+        SEED_SETTINGS.stats.deliveryTime,
+        30
+      ),
+    },
+    showreelDriveUrl: clampOptionalString(data.showreelDriveUrl, 500),
+    contactEmail: clampString(data.contactEmail, SEED_SETTINGS.contactEmail, 120),
+    socialLinks: {
+      instagram: clampOptionalString(data.instagram, 300),
+      youtube: clampOptionalString(data.youtube, 300),
+      twitter: clampOptionalString(data.twitter, 300),
+      linkedin: clampOptionalString(data.linkedin, 300),
+    },
+  };
+}
+
+export function isUserAuthorizedAdmin(user: User | null): boolean {
+  if (!user) return false;
+  return (
+    user.emailVerified === true &&
+    (user.email || '').toLowerCase() === ADMIN_EMAIL
+  );
+}
+
+export function subscribeAdminAuth(
+  onChange: (state: FirebaseAuthState) => void
+): Unsubscribe {
+  return onAuthStateChanged(auth, (user) => {
+    onChange({
+      authReady: true,
+      user,
+      isAuthorizedAdmin: isUserAuthorizedAdmin(user),
+    });
+  });
+}
+
+export async function signInAdminWithGoogle(): Promise<User> {
+  const result = await signInWithPopup(auth, googleProvider);
+  const user = result.user;
+  if (!isUserAuthorizedAdmin(user)) {
+    const signedInEmail = user.email || 'unknown account';
+    await signOut(auth);
+    throw new Error(
+      `Signed in as ${signedInEmail}, which is not authorized. Please sign in with ${ADMIN_EMAIL}.`
+    );
+  }
+  return user;
+}
+
+export async function signOutAdmin(): Promise<void> {
+  await signOut(auth);
+}
+
+export function subscribePublishedProjects(
+  onData: (projects: Project[]) => void,
+  onError: (error: Error) => void
+): Unsubscribe {
+  const path = 'projects';
+  const liveQuery = query(
+    collection(db, path),
+    where('is_published', '==', true),
+    limit(50)
+  );
+  return onSnapshot(
+    liveQuery,
+    (snapshot) => {
+      if (snapshot.empty) {
+        onData([...SEED_PROJECTS]);
+        return;
+      }
+      const list = snapshot.docs
+        .map((d) => docToProject(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => a.sort_order - b.sort_order);
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(
+          wrapped instanceof Error
+            ? wrapped
+            : new Error('Unable to load portfolio projects.')
+        );
+      }
+    }
+  );
+}
+
+export function subscribeSiteSettings(
+  onData: (settings: SiteSettings) => void,
+  onError?: (error: Error) => void
+): Unsubscribe {
+  const path = 'site_settings/global';
+  const ref = doc(db, 'site_settings', 'global');
+  return onSnapshot(
+    ref,
+    (snapshot) => {
+      if (!snapshot.exists()) {
+        onData(SEED_SETTINGS);
+        return;
+      }
+      onData(firestoreToSettings(snapshot.data() as Record<string, unknown>));
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (wrapped) {
+        if (onError) {
+          onError(
+            wrapped instanceof Error
+              ? wrapped
+              : new Error('Unable to load studio settings.')
+          );
+        }
+      }
+    }
+  );
+}
+
+export function subscribeAllProjectsAdmin(
+  onData: (projects: Project[]) => void,
+  onError: (error: Error) => void
+): Unsubscribe {
+  const path = 'projects';
+  const liveQuery = query(collection(db, path), limit(50));
+  return onSnapshot(
+    liveQuery,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) => docToProject(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => a.sort_order - b.sort_order);
+      onData(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(
+          wrapped instanceof Error
+            ? wrapped
+            : new Error('Unable to load admin projects.')
+        );
+      }
+    }
+  );
+}
+
+export async function createProjectAdmin(
+  input: ProjectInput,
+  nextSortOrder: number
+): Promise<Project> {
+  const id = `proj-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const path = `projects/${id}`;
+  const createdAt = new Date().toISOString();
+  const payload = buildProjectPayload(input, nextSortOrder, createdAt);
+
+  try {
+    await setDoc(doc(db, 'projects', id), payload);
+    return { id, ...payload };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function seedStarterProjectsAdmin(): Promise<void> {
+  const path = 'projects';
+  try {
+    const batch = writeBatch(db);
+    for (const seed of SEED_PROJECTS) {
+      const payload = buildProjectPayload(
+        {
+          title: seed.title,
+          subtitle: seed.subtitle,
+          category: seed.category,
+          duration: seed.duration,
+          drive_url: seed.drive_url,
+          drive_file_id: seed.drive_file_id,
+          thumbnail_url: seed.thumbnail_url,
+          client_name: seed.client_name,
+          client_logo_url: seed.client_logo_url,
+          is_featured: seed.is_featured,
+          is_published: seed.is_published,
+        },
+        seed.sort_order,
+        seed.created_at
+      );
+      batch.set(doc(db, 'projects', seed.id), payload);
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
 }
 
 export async function updateProjectAdmin(
-  id: string,
+  existing: Project,
   patch: Partial<ProjectInput>
 ): Promise<Project> {
-  if (!staticModeDetected) {
-    const res = await fetch(`/api/admin/projects/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: authHeaders(),
-      body: JSON.stringify(patch),
-    });
-    if (isJsonResponse(res)) {
-      return parseJson<Project>(res);
-    }
-    staticModeDetected = true;
-  }
-
-  const existing = readLocalProjects();
-  const idx = existing.findIndex((p) => p.id === id);
-  if (idx === -1) throw new Error('Project not found.');
-  const prev = existing[idx];
-  const nextDriveUrl =
-    typeof patch.drive_url === 'string' ? patch.drive_url : prev.drive_url;
-  const updated: Project = {
-    ...prev,
-    ...patch,
-    drive_url: nextDriveUrl,
+  const path = `projects/${existing.id}`;
+  const mergedInput: ProjectInput = {
+    title: patch.title ?? existing.title,
+    subtitle: patch.subtitle ?? existing.subtitle,
+    category: patch.category ?? existing.category,
+    duration: patch.duration ?? existing.duration,
+    drive_url: patch.drive_url ?? existing.drive_url,
     drive_file_id:
       typeof patch.drive_url === 'string'
-        ? extractDriveFileId(nextDriveUrl)
-        : prev.drive_file_id,
+        ? extractDriveFileId(patch.drive_url)
+        : (patch.drive_file_id ?? existing.drive_file_id),
+    thumbnail_url: patch.thumbnail_url ?? existing.thumbnail_url,
+    client_name: patch.client_name ?? existing.client_name,
+    client_logo_url: patch.client_logo_url ?? existing.client_logo_url,
+    is_featured: patch.is_featured ?? existing.is_featured,
+    is_published: patch.is_published ?? existing.is_published,
+    sort_order: patch.sort_order ?? existing.sort_order,
   };
-  existing[idx] = updated;
-  writeLocalProjects(existing);
-  return updated;
+
+  const fullPayload = buildProjectPayload(
+    mergedInput,
+    mergedInput.sort_order ?? existing.sort_order,
+    existing.created_at
+  );
+  // Exclude immutable created_at from updateDoc payload so affectedKeys matches firestore.rules
+  const { created_at: _immutable, ...mutableFields } = fullPayload;
+
+  try {
+    await updateDoc(doc(db, 'projects', existing.id), mutableFields);
+    return { id: existing.id, ...fullPayload };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
 }
 
 export async function deleteProjectAdmin(id: string): Promise<void> {
-  if (!staticModeDetected) {
-    const res = await fetch(`/api/admin/projects/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: authHeaders(),
-    });
-    if (isJsonResponse(res)) {
-      await parseJson<{ ok: boolean }>(res);
-      return;
-    }
-    staticModeDetected = true;
+  const path = `projects/${id}`;
+  try {
+    await deleteDoc(doc(db, 'projects', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
-
-  const next = readLocalProjects()
-    .filter((p) => p.id !== id)
-    .sort((a, b) => a.sort_order - b.sort_order)
-    .map((p, idx) => ({ ...p, sort_order: idx }));
-  writeLocalProjects(next);
 }
 
-export async function reorderProjectsAdmin(orderedIds: string[]): Promise<Project[]> {
-  if (!staticModeDetected) {
-    const res = await fetch('/api/admin/projects/reorder', {
-      method: 'PATCH',
-      headers: authHeaders(),
-      body: JSON.stringify({ orderedIds }),
+export async function reorderProjectsAdmin(
+  orderedProjects: Project[]
+): Promise<void> {
+  const path = 'projects';
+  try {
+    const batch = writeBatch(db);
+    orderedProjects.forEach((project, idx) => {
+      batch.update(doc(db, 'projects', project.id), {
+        sort_order: sanitizeSortOrder(idx, idx),
+      });
     });
-    if (isJsonResponse(res)) {
-      return parseJson<Project[]>(res);
-    }
-    staticModeDetected = true;
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
-
-  const orderMap = new Map<string, number>();
-  orderedIds.forEach((id, idx) => orderMap.set(id, idx));
-  const next = readLocalProjects()
-    .map((p) => ({
-      ...p,
-      sort_order: orderMap.has(p.id)
-        ? (orderMap.get(p.id) as number)
-        : p.sort_order + orderedIds.length,
-    }))
-    .sort((a, b) => a.sort_order - b.sort_order)
-    .map((p, idx) => ({ ...p, sort_order: idx }));
-  writeLocalProjects(next);
-  return next;
 }
 
 export async function updateSiteSettingsAdmin(
   settings: SiteSettings
 ): Promise<SiteSettings> {
-  if (!staticModeDetected) {
-    const res = await fetch('/api/admin/settings', {
-      method: 'PUT',
-      headers: authHeaders(),
-      body: JSON.stringify(settings),
-    });
-    if (isJsonResponse(res)) {
-      return parseJson<SiteSettings>(res);
-    }
-    staticModeDetected = true;
+  const path = 'site_settings/global';
+  const payload = settingsToFirestore(settings);
+  try {
+    await setDoc(doc(db, 'site_settings', 'global'), payload);
+    return firestoreToSettings(payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
-
-  writeLocalSettings(settings);
-  return settings;
 }

@@ -1,0 +1,168 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'ankushisediting@gmail.com';
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll([
+          'title',
+          'subtitle',
+          'category',
+          'duration',
+          'drive_url',
+          'drive_file_id',
+          'thumbnail_url',
+          'client_name',
+          'client_logo_url',
+          'is_featured',
+          'is_published',
+          'sort_order',
+          'created_at'
+        ])
+        && data.keys().hasOnly([
+          'title',
+          'subtitle',
+          'category',
+          'duration',
+          'drive_url',
+          'drive_file_id',
+          'thumbnail_url',
+          'client_name',
+          'client_logo_url',
+          'is_featured',
+          'is_published',
+          'sort_order',
+          'created_at'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.subtitle is string && data.subtitle.size() <= 180
+        && data.category is string && data.category in ['Commercial', 'Short-form', 'Long-form', 'Social', 'Podcast']
+        && data.duration is string && data.duration.size() >= 1 && data.duration.size() <= 20
+        && data.drive_url is string && data.drive_url.size() <= 500
+        && data.drive_file_id is string && data.drive_file_id.size() <= 128
+        && data.thumbnail_url is string && data.thumbnail_url.size() <= 500
+        && data.client_name is string && data.client_name.size() >= 1 && data.client_name.size() <= 100
+        && data.client_logo_url is string && data.client_logo_url.size() <= 500
+        && data.is_featured is bool
+        && data.is_published is bool
+        && data.sort_order is int && data.sort_order >= 0 && data.sort_order <= 10000
+        && data.created_at is string && data.created_at.size() >= 1 && data.created_at.size() <= 64;
+    }
+
+    function isValidSiteSettings(data) {
+      return data.keys().hasAll([
+          'views',
+          'retention',
+          'projects',
+          'deliveryTime',
+          'showreelDriveUrl',
+          'contactEmail',
+          'instagram',
+          'youtube',
+          'twitter',
+          'linkedin'
+        ])
+        && data.keys().hasOnly([
+          'views',
+          'retention',
+          'projects',
+          'deliveryTime',
+          'showreelDriveUrl',
+          'contactEmail',
+          'instagram',
+          'youtube',
+          'twitter',
+          'linkedin'
+        ])
+        && data.views is string && data.views.size() >= 1 && data.views.size() <= 30
+        && data.retention is string && data.retention.size() >= 1 && data.retention.size() <= 30
+        && data.projects is string && data.projects.size() >= 1 && data.projects.size() <= 30
+        && data.deliveryTime is string && data.deliveryTime.size() >= 1 && data.deliveryTime.size() <= 30
+        && data.showreelDriveUrl is string && data.showreelDriveUrl.size() <= 500
+        && data.contactEmail is string && data.contactEmail.size() >= 3 && data.contactEmail.size() <= 120
+        && data.instagram is string && data.instagram.size() <= 300
+        && data.youtube is string && data.youtube.size() <= 300
+        && data.twitter is string && data.twitter.size() <= 300
+        && data.linkedin is string && data.linkedin.size() <= 300;
+    }
+
+    match /projects/{projectId} {
+      allow get: if isValidId(projectId) && (resource.data.is_published == true || isAdmin());
+      allow list: if resource.data.is_published == true || isAdmin();
+      allow create: if isAdmin() && isValidId(projectId) && isValidProject(incoming());
+      allow update: if isAdmin()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && incoming().created_at == existing().created_at
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'subtitle',
+          'category',
+          'duration',
+          'drive_url',
+          'drive_file_id',
+          'thumbnail_url',
+          'client_name',
+          'client_logo_url',
+          'is_featured',
+          'is_published',
+          'sort_order'
+        ]);
+      allow delete: if isAdmin() && isValidId(projectId);
+    }
+
+    match /site_settings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'global';
+      allow list: if false;
+      allow create: if isAdmin() && isValidId(settingId) && settingId == 'global' && isValidSiteSettings(incoming());
+      allow update: if isAdmin()
+        && isValidId(settingId)
+        && settingId == 'global'
+        && isValidSiteSettings(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'views',
+          'retention',
+          'projects',
+          'deliveryTime',
+          'showreelDriveUrl',
+          'contactEmail',
+          'instagram',
+          'youtube',
+          'twitter',
+          'linkedin'
+        ]);
+      allow delete: if false;
+    }
+
+    // Startup connection check document
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+  }
+}
